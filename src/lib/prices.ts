@@ -118,10 +118,8 @@ const CNBC_SOURCE: PriceSource = {
   parse: parseCnbc,
 };
 
-// Hyperliquid's MSTR perpetual trades 24/7 and tracks the stock closely, so it
-// fills the overnight / weekend gap when Robinhood is not reachable. On
-// weekends it is the only source we trust (Robinhood keeps showing Friday's
-// close), so it is queried first.
+// Hyperliquid's MSTR perpetual trades 24/7. It can be selected explicitly or
+// used by automatic routing overnight and as the first choice on local weekends.
 const HYPERLIQUID_SOURCE: PriceSource = {
   name: 'Hyperliquid',
   url: 'https://api.hyperliquid.xyz/info',
@@ -157,7 +155,9 @@ export function fetchBtcPrice(): Promise<PriceQuote> {
   return fetchFirst(BTC_SOURCES);
 }
 
-export function fetchMstrQuote(robinhoodProxyUrl?: string): Promise<PriceQuote> {
+export function fetchMstrQuote(robinhoodProxyUrl?: string, hyperliquidOnly = false): Promise<PriceQuote> {
+  if (hyperliquidOnly) return fetchFirst([HYPERLIQUID_SOURCE]);
+
   // On the local weekend the stock market is closed and Robinhood keeps
   // returning Friday's close, so we go straight to the 24/7 Hyperliquid perp.
   if (isLocalWeekend()) {

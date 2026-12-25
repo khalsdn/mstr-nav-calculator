@@ -20,6 +20,7 @@ interface PersistedInputs {
   debt: number;
   preferredStock: number;
   isAutoMstr: boolean;
+  useHyperliquid: boolean;
   alertThreshold?: number;
   defaultsAsOf?: string; // asOf of the defaults.json the saved company figures came from
 }
@@ -128,6 +129,8 @@ export default function App() {
   
   const [mstrPrice, setMstrPrice] = useState<number>(persisted.mstrPrice ?? 135.66);
   const [isAutoMstr, setIsAutoMstr] = useState<boolean>(persisted.isAutoMstr ?? true);
+  const [useHyperliquid, setUseHyperliquid] = useState<boolean>(persisted.useHyperliquid ?? false);
+  const mstrRequestId = useRef(0);
   const [isLoadingMstr, setIsLoadingMstr] = useState(false);
   const [mstrLastUpdated, setMstrLastUpdated] = useState<Date | null>(null);
   const [mstrSource, setMstrSource] = useState<string | null>(null);
@@ -218,22 +221,53 @@ export default function App() {
     }
   }, []);
 
+  const mstrProxyUrl = useHyperliquid ? undefined : defaults.robinhoodProxyUrl;
+  const canFetchMstr = isAutoMstr && (useHyperliquid || isConfigLoaded);
+
   const fetchMstrPrice = useCallback(async () => {
-    if (!isAutoMstr) return;
+    if (!canFetchMstr) return;
+    const requestId = ++mstrRequestId.current;
     setIsLoadingMstr(true);
     try {
-      const { price, source } = await fetchMstrQuote(defaults.robinhoodProxyUrl);
+      const { price, source } = await fetchMstrQuote(mstrProxyUrl, useHyperliquid);
+      if (requestId !== mstrRequestId.current) return;
       setMstrPrice(price);
       setMstrSource(source);
       setMstrLastUpdated(new Date());
       setMstrError(null);
     } catch (error) {
+      if (requestId !== mstrRequestId.current) return;
       console.error('Failed to fetch MSTR price:', error);
-      setMstrError('Could not fetch MSTR price');
+      setMstrError(useHyperliquid ? 'Could not fetch the Hyperliquid MSTR price' : 'Could not fetch MSTR price');
     } finally {
-      setIsLoadingMstr(false);
+      if (requestId === mstrRequestId.current) setIsLoadingMstr(false);
     }
-  }, [isAutoMstr, defaults.robinhoodProxyUrl]);
+  }, [canFetchMstr, mstrProxyUrl, useHyperliquid]);
+
+  const invalidateMstrRequests = useCallback(() => {
+    mstrRequestId.current++;
+  }, []);
+
+  const clearMstrQuoteStatus = () => {
+    // Ignore responses from before the mode change; keep the last price visible.
+    invalidateMstrRequests();
+    setIsLoadingMstr(false);
+    setMstrLastUpdated(null);
+    setMstrSource(null);
+    setMstrError(null);
+  };
+
+  const changeAutoMstr = (enabled: boolean) => {
+    clearMstrQuoteStatus();
+    setIsAutoMstr(enabled);
+    if (!enabled) setUseHyperliquid(false);
+  };
+
+  const changeHyperliquid = (enabled: boolean) => {
+    clearMstrQuoteStatus();
+    setUseHyperliquid(enabled);
+    if (enabled) setIsAutoMstr(true);
+  };
 
   const fetchEurRate = useCallback(async () => {
     try {
@@ -257,19 +291,21 @@ export default function App() {
     return () => clearInterval(interval);
   }, [fetchEurRate]);
 
-  // Fetch MSTR every 30 seconds once defaults.json (which holds the proxy URL) has loaded
+  // Fetch immediately when the mode changes, then refresh every 30 seconds.
   useEffect(() => {
-    if (isAutoMstr && isConfigLoaded) {
-      fetchMstrPrice();
-      const interval = setInterval(fetchMstrPrice, 30000);
-      return () => clearInterval(interval);
-    }
-  }, [isAutoMstr, isConfigLoaded, fetchMstrPrice]);
+    if (!canFetchMstr) return;
+    fetchMstrPrice();
+    const interval = setInterval(fetchMstrPrice, 30000);
+    return () => {
+      clearInterval(interval);
+      invalidateMstrRequests();
+    };
+  }, [canFetchMstr, fetchMstrPrice, invalidateMstrRequests]);
 
   // Persist input values to localStorage whenever they change
   useEffect(() => {
-    saveInputs({ mstrPrice, btcHoldings, basicShares, usdReserve, debt, preferredStock, isAutoMstr, alertThreshold, defaultsAsOf });
-  }, [mstrPrice, btcHoldings, basicShares, usdReserve, debt, preferredStock, isAutoMstr, alertThreshold, defaultsAsOf]);
+    saveInputs({ mstrPrice, btcHoldings, basicShares, usdReserve, debt, preferredStock, isAutoMstr, useHyperliquid, alertThreshold, defaultsAsOf });
+  }, [mstrPrice, btcHoldings, basicShares, usdReserve, debt, preferredStock, isAutoMstr, useHyperliquid, alertThreshold, defaultsAsOf]);
 
   const navData: NavData = {
     btcPrice,
@@ -427,7 +463,11 @@ export default function App() {
                           <Info className="w-4 h-4 text-slate-500 cursor-help" />
                         </TooltipTrigger>
                         <TooltipContent>
-                          <p>{isAutoMstr ? 'Every 30 seconds from Robinhood (via the proxy or a CORS extension); otherwise CNBC from 4am-8pm ET and the Hyperliquid 24/7 MSTR perp overnight. On Saturdays and Sundays (your local time) the Hyperliquid perp is always used, since Robinhood only shows Friday\u2019s close' : 'Enter the current MSTR stock price manually'}</p>
+                          <p>{!isAutoMstr
+                            ? 'Enter the current MSTR stock price manually.'
+                            : useHyperliquid
+                              ? 'Uses only the Hyperliquid MSTR perpetual midpoint, refreshed every 30 seconds.'
+                              : 'Refreshes every 30 seconds. Prefers Robinhood on weekdays, with CNBC and Hyperliquid as fallbacks. On local weekends, Hyperliquid is tried first.'}</p>
                         </TooltipContent>
                       </Tooltip>
                     </TooltipProvider>
@@ -437,13 +477,22 @@ export default function App() {
                     <Switch 
                       id="auto-mstr" 
                       checked={isAutoMstr} 
-                      onCheckedChange={setIsAutoMstr} 
+                      onCheckedChange={changeAutoMstr}
                       className="data-[state=checked]:bg-blue-500"
                     />
                   </div>
                 </div>
               </CardHeader>
               <CardContent>
+                <div className="flex items-center gap-2 mb-3">
+                  <Switch
+                    id="hyperliquid-mstr"
+                    checked={useHyperliquid}
+                    onCheckedChange={changeHyperliquid}
+                    className="data-[state=checked]:bg-blue-500"
+                  />
+                  <Label htmlFor="hyperliquid-mstr" className="text-xs text-slate-400">Use Hyperliquid price</Label>
+                </div>
                 <div className="flex gap-3">
                   <div className="flex-1">
                     <Input
@@ -461,7 +510,8 @@ export default function App() {
                       variant="outline"
                       size="icon"
                       onClick={fetchMstrPrice}
-                      disabled={isLoadingMstr}
+                      disabled={!canFetchMstr || isLoadingMstr}
+                      aria-label="Refresh MSTR price"
                       className="border-slate-600 hover:bg-slate-700"
                     >
                       <RefreshCw className={`w-4 h-4 ${isLoadingMstr ? 'animate-spin' : ''}`} />
@@ -474,7 +524,7 @@ export default function App() {
                       ≈ €{(mstrPrice * eurRate).toFixed(2)} EUR
                     </p>
                   )}
-                  {isAutoMstr && (
+                  {isAutoMstr && (mstrLastUpdated || !mstrError) && (
                     <p className={`text-xs transition-colors duration-300 ${getUpdateColor(mstrLastUpdated)}`}>
                       Updated: {formatTimeSince(mstrLastUpdated)}
                       {mstrSource && <span className="text-slate-500"> · {mstrSource}</span>}
